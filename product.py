@@ -8,10 +8,12 @@ import argparse
 import base64
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
-from urllib.parse import urlsplit
+import tempfile
+from urllib.parse import quote, urlsplit
 
 import smoke
 from poc import ROOT, RUNTIME, LocalConnectionError
@@ -223,6 +225,21 @@ def project_quota(metadata, override=None):
     return value
 
 
+def write_private(path, content):
+    """Atomically replace a private file, keeping the previous checkpoint on failure."""
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as out:
+        temporary = Path(out.name)
+        try:
+            out.write(content)
+            out.flush()
+            os.fsync(out.fileno())
+            out.close()
+            os.replace(temporary, path)
+        finally:
+            out.close()
+            temporary.unlink(missing_ok=True)
+
+
 def issue(catalog, args):
     expiry = datetime.fromisoformat(args.expires.replace('Z','+00:00'))
     if expiry.tzinfo is None or expiry <= datetime.now(timezone.utc):
@@ -233,42 +250,79 @@ def issue(catalog, args):
             raise ValueError('--not-before must precede expiry and include timezone')
     if args.deployments < 1 or args.concurrent_users < 1:
         raise ValueError('Deployment and concurrent-user limits must be positive')
-    policy_id = catalog['policies'][args.plan]
-    policy = smoke.request('GET', '/policies/'+policy_id)['data']
-    max_projects = project_quota(policy['attributes'].get('metadata') or {}, getattr(args, 'max_projects', None))
-    if args.deployments > 1 and not policy['attributes']['floating']:
-        raise ValueError(
-            '此方案在 Keygen 設為 non-floating，只允許 1 台設備。'
-            '若需多套部署，請在 Portal 將該 Policy 的 floating 設為 true；'
-            '離線部署應保持 requireHeartbeat／requireCheckIn 關閉。'
-        )
-    users = smoke.request('GET','/users?email='+__import__('urllib.parse',fromlist=['quote']).quote(args.customer))['data']
-    customer = next((u for u in users if u['attributes']['email'] == args.customer),None)
-    if customer is None:
-        customer = smoke.create('users', {'email':args.customer, 'role':'user'})
-    metadata = {'plan': args.plan, 'concurrent_users': args.concurrent_users, 'concurrent_scope': 'per_deployment', 'max_projects': max_projects}
-    if args.not_before:
-        metadata['not_before'] = args.not_before
-    license = smoke.create('licenses', {
-        'name': 'SBOMScan '+args.plan+' — '+args.customer, 'expiry':expiry.isoformat(),
-        'maxMachines':args.deployments, 'maxProcesses':args.concurrent_users, 'metadata':metadata,
-    }, {'policy':('policies',policy_id),'owner':('users',customer['id'])})
-    output = {'license_id':license['id'],'license_key':license['attributes']['key'], 'customer':args.customer,
-              'product_id':catalog['product_id'],'expires':expiry.isoformat(), 'concurrent_users':args.concurrent_users, 'max_projects': max_projects}
+    request_identity = [
+        catalog['account_id'], catalog['product_id'], args.plan, args.customer,
+        expiry.isoformat(), args.not_before, args.deployments, args.concurrent_users,
+        getattr(args, 'max_projects', None), args.fingerprint,
+    ]
+    digest = hashlib.sha256(json.dumps(request_identity).encode()).hexdigest()
+    checkpoint = RUNTIME / ('issue-pending-' + digest + '.json')
+    with open(checkpoint.with_suffix('.lock'), 'a+b') as lock:
+        if os.name == 'nt':
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        finish_issue(catalog, args, expiry, checkpoint)
+
+
+def finish_issue(catalog, args, expiry, checkpoint):
+    progress = json.loads(checkpoint.read_text(encoding='utf-8')) if checkpoint.exists() else {}
+
+    def remember(**values):
+        progress.update(values)
+        write_private(checkpoint, json.dumps(progress, indent=2))
+
+    if 'license' not in progress:
+        policy_id = catalog['policies'][args.plan]
+        policy = smoke.request('GET', '/policies/'+policy_id)['data']
+        max_projects = project_quota(policy['attributes'].get('metadata') or {}, getattr(args, 'max_projects', None))
+        if args.deployments > 1 and not policy['attributes']['floating']:
+            raise ValueError(
+                '此方案在 Keygen 設為 non-floating，只允許 1 台設備。'
+                '若需多套部署，請在 Portal 將該 Policy 的 floating 設為 true；'
+                '離線部署應保持 requireHeartbeat／requireCheckIn 關閉。'
+            )
+        if 'customer_id' not in progress:
+            users = smoke.request('GET', '/users?email='+quote(args.customer))['data']
+            customer = next((u for u in users if u['attributes']['email'] == args.customer), None)
+            if customer is None:
+                customer = smoke.create('users', {'email': args.customer, 'role': 'user'})
+            remember(customer_id=customer['id'])
+        metadata = {'plan': args.plan, 'concurrent_users': args.concurrent_users,
+                    'concurrent_scope': 'per_deployment', 'max_projects': max_projects}
+        if args.not_before:
+            metadata['not_before'] = args.not_before
+        license = smoke.create('licenses', {
+            'name': 'SBOMScan '+args.plan+' — '+args.customer, 'expiry': expiry.isoformat(),
+            'maxMachines': args.deployments, 'maxProcesses': args.concurrent_users, 'metadata': metadata,
+        }, {'policy': ('policies', policy_id), 'owner': ('users', progress['customer_id'])})
+        remember(license={
+            'license_id': license['id'], 'license_key': license['attributes']['key'],
+            'customer': args.customer, 'product_id': catalog['product_id'], 'expires': expiry.isoformat(),
+            'concurrent_users': args.concurrent_users, 'max_projects': max_projects,
+        })
+
+    output = progress['license'].copy()
+    license_id = output['license_id']
     if args.fingerprint:
-        machine = smoke.create('machines', {'name':'SBOMScan customer installation','fingerprint':args.fingerprint},
-                               {'license':('licenses',license['id'])})
-        ttl = max(3600, int((expiry-datetime.now(timezone.utc)).total_seconds()))
-        result = smoke.request('POST','/machines/'+machine['id']+'/actions/check-out?algorithm=base64%2Bed25519&include=license,license.entitlements,license.policy&ttl='+str(ttl))
-        certificate = result['data']['attributes']['certificate']
-        path = RUNTIME/(license['id']+'.lic')
-        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-        with os.fdopen(fd,'w') as f:
-            f.write(certificate)
+        if 'machine_id' not in progress:
+            machine = smoke.create('machines', {'name': 'SBOMScan customer installation', 'fingerprint': args.fingerprint},
+                                   {'license': ('licenses', license_id)})
+            remember(machine_id=machine['id'])
+        path = RUNTIME / (license_id+'.lic')
+        if not path.exists():
+            ttl = max(3600, int((expiry-datetime.now(timezone.utc)).total_seconds()))
+            result = smoke.request('POST', '/machines/'+progress['machine_id']
+                                   +'/actions/check-out?algorithm=base64%2Bed25519&include=license,license.entitlements,license.policy&ttl='+str(ttl))
+            write_private(path, result['data']['attributes']['certificate'])
         output['machine_file'] = str(path)
-    path = RUNTIME/(license['id']+'.json')
-    smoke.private_json(path,output)
-    print('Issued license:',license['id'])
+    path = RUNTIME / (license_id+'.json')
+    write_private(path, json.dumps(output, indent=2))
+    checkpoint.unlink()
+    print('Issued license:', license_id)
     print('Private delivery record:',path)
     if args.fingerprint:
         print('Customer machine file:',output['machine_file'])

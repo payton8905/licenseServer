@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
 from pathlib import Path
@@ -64,6 +65,37 @@ class CatalogRecoveryTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'another server or account'):
                 module.list_resources('/products')
 
+
+class IssuanceRecoveryTests(unittest.TestCase):
+    def test_offline_checkout_retries_existing_license_and_machine(self):
+        with tempfile.TemporaryDirectory() as directory:
+            product, smoke = load_product(directory)
+            smoke.create.side_effect = [
+                {'id': 'license', 'attributes': {'key': 'test-key'}},
+                {'id': 'machine'},
+            ]
+            smoke.request = MagicMock(side_effect=[
+                {'data': {'attributes': {'floating': True, 'metadata': {'max_projects': 3}}}},
+                {'data': [{'id': 'user', 'attributes': {'email': 'customer@example.com'}}]},
+                RuntimeError('checkout failed'),
+                {'data': {'attributes': {'certificate': 'signed fixture'}}},
+            ])
+            args = types.SimpleNamespace(
+                expires=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+                not_before=None, deployments=1, concurrent_users=1,
+                plan='Trial', customer='customer@example.com', fingerprint='device',
+            )
+            catalog = {'account_id': 'account', 'product_id': 'product', 'policies': {'Trial': 'policy'}}
+            with self.assertRaisesRegex(RuntimeError, 'checkout failed'):
+                product.issue(catalog, args)
+            product.issue(catalog, args)
+            self.assertEqual([call.args[0] for call in smoke.create.call_args_list], ['licenses', 'machines'])
+            self.assertIn('/machines/machine/actions/check-out', smoke.request.call_args.args[1])
+            self.assertEqual((Path(directory) / 'license.lic').read_text(), 'signed fixture')
+            record = json.loads((Path(directory) / 'license.json').read_text())
+            self.assertEqual(record['license_id'], 'license')
+            self.assertEqual(record['max_projects'], 3)
+            self.assertEqual(list(Path(directory).glob('issue-pending-*.json')), [])
 
 if __name__ == '__main__':
     unittest.main()
