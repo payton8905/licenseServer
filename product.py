@@ -58,6 +58,11 @@ def list_resources(path):
     return resources
 
 
+def catalog_entitlements():
+    return {item['attributes']['code']: item['id'] for item in list_resources('/entitlements')
+            if item['attributes'].get('code') in FEATURES}
+
+
 def recover_catalog():
     """A fresh checkout must reuse existing API objects when local state is lost."""
     matches = [p for p in list_resources('/products') if p['attributes'].get('name') == 'SBOMScan']
@@ -79,7 +84,7 @@ def recover_catalog():
             mapping[tier] = policy['id']
     if unknown and len(mapping) != len(PLANS):
         raise ValueError('Custom policy names prevent automatic catalog recovery; restore product-catalog.json before continuing')
-    entitlements = {e['attributes']['code']: e['id'] for e in list_resources('/entitlements') if e['attributes'].get('code') in FEATURES}
+    entitlements = catalog_entitlements()
     catalog = {'account_id': smoke.ENV['KEYGEN_ACCOUNT_ID'], 'product_id': product_id,
                'policies': mapping, 'entitlements': entitlements,
                'pending_policy_entitlements': [], 'deployment_model_version': 3}
@@ -107,9 +112,13 @@ def initialize():
     recovered = recover_catalog()
     if recovered is not None:
         return recovered
-    product = smoke.create('products', {'name': 'SBOMScan', 'metadata': {'commercial_plans_finalized': False}})
+    entitlements = catalog_entitlements()
+    product = smoke.create('products', {
+        'name': 'SBOMScan', 'distributionStrategy': 'LICENSED',
+        'metadata': {'commercial_plans_finalized': False},
+    })
     catalog = {'product_id': product['id'], 'account_id': smoke.ENV['KEYGEN_ACCOUNT_ID'], 'policies': {},
-               'entitlements': dict(catalog.get('entitlements', {})) if catalog else {}}
+               'entitlements': entitlements}
     # Save each successful step so retrying does not duplicate objects.
     smoke.private_json(CATALOG, catalog)
     return catalog
